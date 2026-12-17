@@ -10,11 +10,12 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 # 사용자에게 새 버전을 배포할 때 버전과 마지막 수정 날짜를 함께 갱신한다.
-$ToolVersion = '3.1.8'
-$ToolUpdated = '2026-11-21'
+$ToolVersion = '3.2.3'
+$ToolUpdated = '2026-12-18'
 $ReleaseLabel = "v$ToolVersion | 최종 수정 $ToolUpdated"
 $QuietGit = @(if ($Action -eq 'Menu') { '--quiet' })
-$DefaultPrivatePattern = '(^|/)(\.private|\.git|data|outputs)(/|$)|(^|/)\.clasp(?:rc)?\.json$|(^|/)\.env($|\.)|\.(pem|key|pfx|p12)$|(^|/)([^/]*(credential|oauth|secret|token)[^/]*\.(json|env)|회원설정\.json|배포정보\.json|독서기록[^/]*\.json|[^/]*전체백업[^/]*\.json)$'
+$DefaultPrivatePattern = '(^|/)(\.private|\.git|outputs|node-compile-cache)(/|$)|(^|/)\.clasp(?:rc)?\.json$|(^|/)\.env($|\.)|\.(pem|key|pfx|p12|pdf)$|(^|/)([^/]*(credential|oauth|secret|token)[^/]*\.(json|env)|회원설정\.json|배포정보\.json|독서기록[^/]*\.json|[^/]*전체백업[^/]*\.json)$'
+$PrivateDataDirectoryPattern = '(^|/)data(/|$)'
 
 function Find-Git {
     $command = Get-Command git.exe -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
@@ -67,6 +68,7 @@ function Get-NulPaths {
 }
 
 function Get-Branch {
+    if ($DeploymentCommit) { return $WorkBranch }
     $branch = & $GitExe symbolic-ref --quiet --short HEAD
     if ($LASTEXITCODE -ne 0) { throw '먼저 작업 브랜치로 전환하세요.' }
     return $branch
@@ -162,7 +164,7 @@ function Read-SyncConfig {
     $config = [pscustomobject]@{
         workBranch = 'dev'; releaseBranch = $null; remote = $null; minNodeVersion = 22
         checkTasks = @(); checkCommands = @(); deployment = $null
-        dataNotice = '개인 파일과 인증 정보는 Git 밖에 보관'; extraSensitivePattern = ''
+        dataNotice = '개인 파일과 인증 정보는 Git 밖에 보관'; extraSensitivePattern = ''; dataSourcePaths = @()
     }
     $custom = $null
     if (Test-Path -LiteralPath $ConfigPath) {
@@ -198,6 +200,13 @@ function Read-SyncConfig {
     }
     Assert-Steps $config.checkCommands 'checkCommands'
     if ($config.extraSensitivePattern -isnot [string]) { throw 'extraSensitivePattern에는 문자열을 사용하세요.' }
+    Assert-Array $config.dataSourcePaths 'dataSourcePaths'
+    foreach ($path in $config.dataSourcePaths) {
+        if ($path -isnot [string] -or $path -notmatch '/data/[^/].*\.(js|mjs|cjs)$' -or
+            $path -match '^/|^data/|//|(^|/)\.{1,2}(/|$)|[\\:*?"<>|\x00-\x1f]' -or $path -match $DefaultPrivatePattern) {
+            throw 'dataSourcePaths에는 프로젝트 내부의 하위 data 폴더에 있는 JavaScript 소스 경로를 파일별로 지정하세요. 예: src/data/catalog.js'
+        }
+    }
     $deploy = $config.deployment
     if ($null -ne $deploy) {
         if ($deploy -isnot [pscustomobject]) { throw 'deployment에는 객체 또는 null을 사용하세요.' }
@@ -324,10 +333,15 @@ function Show-TreeChanges([string]$Label, [string]$From, [string]$To) {
     $changes | Out-Host
 }
 
+function Get-ProtectedPaths([string[]]$Paths) {
+    $Paths | Where-Object {
+        $_ -match $DefaultPrivatePattern -or ($ExtraPrivateRegex -and $ExtraPrivateRegex.IsMatch($_)) -or
+            ($_ -match $PrivateDataDirectoryPattern -and $DataSourcePaths -cnotcontains $_)
+    } | Sort-Object -Unique
+}
+
 function Assert-AllowedPaths([string[]]$Paths) {
-    $blocked = @($Paths | Where-Object {
-        $_ -match $DefaultPrivatePattern -or ($ExtraPrivateRegex -and $ExtraPrivateRegex.IsMatch($_))
-    } | Sort-Object -Unique)
+    $blocked = @(Get-ProtectedPaths $Paths)
     if ($blocked.Count) {
         $blocked | Out-Host
         throw '개인 데이터 또는 인증 파일 경로가 포함되어 작업을 중단했습니다.'
@@ -365,15 +379,35 @@ function Confirm-Publish([string]$Target, [switch]$DirectDeploy) {
 }
 
 function Start-Project {
-    Write-WorkStep 1 3 '작업 트리에 미커밋 변경이 있는지 확인'
-    Assert-NoPendingOperation
-    Assert-Clean -AllowNewConfig
+    Write-WorkStep 1 3 '원본 작업 폴더 상태 확인'
+    $changes = @(Invoke-Git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+    $needsIsolatedStart = $changes.Count -gt 0 -and -not ($changes.Count -eq 1 -and $changes[0] -ceq '?? sync.config.json')
+    try { Assert-NoPendingOperation } catch { $needsIsolatedStart = $true }
     $previousBranch = Invoke-Git branch --show-current
     $previousHead = & $GitExe rev-parse --verify --quiet HEAD
     if ($previousHead) { Write-Host "  전환 전: $previousBranch @ $previousHead" }
     Write-WorkStep 2 3 '원격 커밋과 브랜치 정보 가져오기 (fetch)'
     Write-Host "  조회 대상: $Remote/$WorkBranch"
     Update-RemoteRefs
+    $localRef = "refs/heads/$WorkBranch"
+    if ((Test-Ref $localRef) -and (Test-Ref $WorkRef) -and
+        -not (Test-Ancestor $localRef $WorkRef) -and -not (Test-Ancestor $WorkRef $localRef)) {
+        $needsIsolatedStart = $true
+    }
+    if ($needsIsolatedStart) {
+        $ref = if (Test-Ref $WorkRef) { $WorkRef } elseif (Test-Ref $ReleaseRef) { $ReleaseRef }
+        if (-not $ref) { throw '별도 작업 폴더를 만들 원격 작업 또는 배포 브랜치가 없습니다.' }
+        Write-WorkStep 3 3 '별도 폴더에서 원격 커밋 열기'
+        $root = Join-Path $env:LOCALAPPDATA 'GitHub-Sync\worktrees'
+        $name = (Split-Path -Leaf $ProjectRoot) + '-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+        $path = Join-Path $root $name
+        $commit = Invoke-Git rev-parse $ref
+        New-IsolatedWorktree $commit $path
+        Write-Host "  선택한 원격 커밋: $ref @ $commit"
+        if ($previousHead) { Show-TreeChanges '원본 HEAD와 별도 작업 폴더의 파일 차이' $previousHead $commit }
+        Write-Host '  새 폴더를 열어 작업하세요. 그 폴더를 대상으로 [2]를 실행할 수도 있습니다.'
+        return
+    }
     Write-WorkStep 3 3 '작업 브랜치로 전환하고 필요하면 원격 커밋 반영'
     if (Test-Ref "refs/heads/$WorkBranch") {
         Invoke-Git switch @QuietGit --no-overwrite-ignore $WorkBranch | Out-Host
@@ -406,132 +440,149 @@ function Start-Project {
     if ($Action -ne 'Menu') { Show-Status }
 }
 
-function Merge-RemoteForBackup([string]$Base, [string]$SavedHead) {
-    Write-Host '  로컬 작업 브랜치에 원격 작업 브랜치를 병합합니다.'
+function New-IsolatedWorktree([string]$Commit, [string]$Path) {
+    Invoke-Git worktree add --quiet --detach $Path $Commit | Out-Host
+    Write-Host "  Git 작업 폴더: $Path"
+}
+
+function Remove-IsolatedWorktree([string]$Path) {
+    $parent = [IO.Path]::GetFullPath((Split-Path -Parent $Path)).TrimEnd('\', '/')
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    if ($parent -ine $tempRoot -or (Split-Path -Leaf $Path) -notmatch '^sync-(backup|deploy)-[0-9a-f]{32}$') {
+        Write-Warning "임시 작업 폴더 경로를 확인하지 못했습니다: $Path"
+        return
+    }
+    try { Invoke-Git worktree remove --force $Path | Out-Host }
+    catch { Write-Warning "작업 폴더를 정리하지 못했습니다: $Path" }
+}
+
+function Get-BackupTree([string]$Head) {
+    $paths = @(Get-NulPaths diff HEAD --name-only -z --no-renames --) +
+        @(Get-NulPaths ls-files --others --exclude-standard -z --)
+    $excluded = @(Get-ProtectedPaths $paths)
+    if ($excluded.Count) {
+        Write-Host '  로컬에 남기는 보호 경로:' -ForegroundColor Yellow
+        $excluded | Out-Host
+    }
+    $allowed = @($paths | Sort-Object -Unique -CaseSensitive | Where-Object { $_ -notin $excluded })
+    $removed = @(Get-NulPaths diff HEAD --name-only -z --no-renames --diff-filter=D --) +
+        @(Get-NulPaths diff --cached --name-only -z --no-renames --diff-filter=D --)
+    $protectedRemovals = @(Get-ProtectedPaths $removed)
+    $gitDir = Invoke-Git rev-parse --absolute-git-dir
+    $id = [guid]::NewGuid().ToString('N')
+    $index = Join-Path $gitDir "universal-sync-$id.index"
+    $pathList = Join-Path $gitDir "universal-sync-$id.paths"
+    $oldIndex = $env:GIT_INDEX_FILE
     try {
-        Invoke-Git merge @QuietGit --no-ff --no-edit --no-autostash --no-overwrite-ignore $Base | Out-Host
-    } catch {
-        $mergeHead = Invoke-Git rev-parse --git-path MERGE_HEAD
-        if (Test-Path -LiteralPath $mergeHead) {
-            $conflicts = @(Get-NulPaths diff --name-only -z --diff-filter=U --)
-            try {
-                Invoke-Git merge --abort | Out-Host
-            } catch {
-                throw "병합을 자동으로 취소하지 못했습니다. 작업 변경은 로컬 커밋 $SavedHead 에 남아 있습니다."
-            }
-            if ($conflicts.Count) {
-                Write-Host '  병합 충돌이 난 파일:'
-                $conflicts | Out-Host
-            }
+        $env:GIT_INDEX_FILE = $index
+        Invoke-Git read-tree $Head | Out-Host
+        if ($allowed.Count) {
+            $nulPaths = ($allowed -join [char]0) + [char]0
+            [IO.File]::WriteAllText($pathList, $nulPaths, [Text.UTF8Encoding]::new($false))
+            Invoke-Git --literal-pathspecs add -A "--pathspec-from-file=$pathList" --pathspec-file-nul | Out-Host
         }
-        throw "원격 작업 브랜치를 병합하지 못했습니다. 내 변경은 로컬 커밋 $SavedHead 에 남아 있습니다."
+        if ($protectedRemovals.Count) {
+            [IO.File]::WriteAllText($pathList, (($protectedRemovals -join [char]0) + [char]0), [Text.UTF8Encoding]::new($false))
+            Invoke-Git --literal-pathspecs rm --cached -f --ignore-unmatch "--pathspec-from-file=$pathList" --pathspec-file-nul | Out-Host
+        }
+        Assert-AllowedPaths @(Get-NulPaths diff --cached --name-only -z --no-renames --diff-filter=ACMT --)
+        Invoke-Git write-tree
+    } finally {
+        $env:GIT_INDEX_FILE = $oldIndex
+        foreach ($file in $index, $pathList) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
+        }
     }
 }
 
 function Backup-Project([switch]$DirectDeploy) {
-    Write-WorkStep 1 4 '작업 브랜치 확인 및 원격 정보 가져오기 (fetch)'
+    Write-WorkStep 1 4 '로컬 커밋과 원격 작업 브랜치 확인'
     Assert-NoPendingOperation
-    Assert-WorkBranch
     $head = Invoke-Git rev-parse --verify HEAD
-    Write-Host "  로컬 작업 브랜치: $WorkBranch @ $head"
-    Write-Host "  백업 대상: $Remote/$WorkBranch"
     Update-RemoteRefs
-    $base = $null
-    $incoming = @()
-    $combineAfterSaving = $false
-    if (Test-Ref $WorkRef) {
-        $base = Invoke-Git rev-parse $WorkRef
-        Write-Host "  현재 원격 커밋: $base"
-        if (-not (Test-Ancestor $base $head)) {
-            if (-not (Test-Ancestor $head $base)) { throw '로컬과 원격 이력이 갈라졌습니다. 브랜치를 정리한 뒤 다시 실행하세요.' }
-            if (@(Invoke-Git status --porcelain=v1 --untracked-files=all --ignore-submodules=none).Count) {
-                $combineAfterSaving = $true
-                $incoming = @(Get-NulPaths diff --name-only -z --no-renames $head $base --)
-                Write-Host '  원격 브랜치에 새 커밋이 있습니다. 로컬에서 먼저 커밋한 뒤 병합합니다.'
-            } else {
-                if ($Action -eq 'Menu') { Write-Host '  로컬 작업 브랜치에 원격 커밋을 fast-forward 방식으로 반영합니다.' }
-                Invoke-Git merge @QuietGit --ff-only --no-overwrite-ignore $base | Out-Host
-                $head = $base
-            }
-        }
-    }
-    Write-WorkStep 2 4 '커밋할 파일과 보호 경로 확인'
-    $outgoing = @(Get-OutgoingPaths $base $head)
-    $tracked = @(Get-NulPaths diff HEAD --name-only -z --no-renames --diff-filter=ACMT --)
-    $untracked = @(Get-NulPaths ls-files --others --exclude-standard -z --)
-    Assert-AllowedPaths ($outgoing + $tracked + $untracked)
-    $headBeforeBackup = $head
+    $base = if (Test-Ref $WorkRef) { Invoke-Git rev-parse $WorkRef }
+    Write-Host "  로컬 HEAD: $head / 원격 $Remote/$WorkBranch : $base"
 
-    Write-WorkStep 3 4 '변경 스테이징 및 로컬 커밋'
-    Assert-NoPendingOperation
-    Assert-WorkBranch
-    if ((Invoke-Git rev-parse HEAD) -cne $head) { throw '백업 준비 중 커밋이 바뀌었습니다. 다시 실행하세요.' }
-    Assert-AllowedPaths (@(Get-NulPaths diff HEAD --name-only -z --no-renames --diff-filter=ACMT --) +
-        @(Get-NulPaths ls-files --others --exclude-standard -z --))
-    if (@(Invoke-Git status --porcelain=v1 --untracked-files=all --ignore-submodules=none).Count) {
-        Invoke-Git add -A -- .
-        Assert-AllowedPaths @(Get-NulPaths diff --cached --name-only -z --no-renames --diff-filter=ACMT --)
-        $staged = @(Get-NulPaths diff --cached --name-only -z --no-renames --)
-        if ($staged.Count) {
-            Write-Host "  새 커밋에 포함할 경로: $($staged.Count)개 (A 추가 · M 수정 · D 삭제 · R 이름 변경)"
-            Invoke-Git -c core.quotepath=false diff --cached --no-ext-diff --no-textconv --name-status --find-renames -- | Out-Host
-            Invoke-Git commit @QuietGit -m "작업 백업: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-Host
-            if ($Action -eq 'Menu') { Write-Host "  로컬 커밋 생성: $(Invoke-Git rev-parse --short HEAD)" }
-        }
+    Write-WorkStep 2 4 '보호 파일을 제외한 백업 트리 만들기'
+    $tree = Get-BackupTree $head
+    if ((Invoke-Git rev-parse HEAD) -cne $head) { throw '백업 준비 중 로컬 HEAD가 바뀌었습니다. 다시 실행하세요.' }
+    $gitDir = Invoke-Git rev-parse --absolute-git-dir
+    $statePath = Join-Path $gitDir 'universal-sync-backup.json'
+    $state = if (Test-Path -LiteralPath $statePath) {
+        try { Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { Write-Warning '이전 백업 기록을 읽지 못했습니다. 원격 이력을 기준으로 백업합니다.' }
     }
-    Assert-Clean
-    Assert-WorkBranch
-    $savedHead = Invoke-Git rev-parse HEAD
-    if ($Action -eq 'Menu' -and $savedHead -ceq $head) { Write-Host '  새로 커밋할 변경이 없습니다.' }
-    if ($combineAfterSaving) {
-        if ($savedHead -ceq $head) {
-            Invoke-Git merge @QuietGit --ff-only --no-overwrite-ignore $base | Out-Host
+
+    $target = $WorkBranch
+    $parent = $head
+    $targetBase = $base
+    if ($base -and -not (Test-Ancestor $base $head)) {
+        if ($state.remote -ceq $Remote -and $state.workBranch -ceq $WorkBranch -and
+            $state.target -ceq $WorkBranch -and $state.source -ceq $head -and $state.published -ceq $base) {
+            $parent = $base
         } else {
-            Merge-RemoteForBackup $base $savedHead
-            if ($incoming -contains 'sync.config.json') {
-                throw '원격 프로젝트 설정을 로컬에 병합했습니다. 병합된 설정으로 진행하려면 [2] 또는 [3]을 다시 선택하세요.'
+            $target = "backup/$WorkBranch/$([guid]::NewGuid().ToString('N'))"
+            if ($state.remote -ceq $Remote -and $state.workBranch -ceq $WorkBranch -and
+                $state.source -ceq $head -and $state.target -match ('^backup/' + [regex]::Escape($WorkBranch) + '/[0-9a-f]{32}$')) {
+                $backupRef = "refs/remotes/$Remote/$($state.target)"
+                if ((Test-Ref $backupRef) -and (Invoke-Git rev-parse $backupRef) -ceq $state.published) {
+                    $target = $state.target
+                    $parent = $state.published
+                }
             }
-            Assert-NoPendingOperation
-            Assert-Clean
-            Assert-WorkBranch
+            $targetBase = if ($parent -cne $head) { $parent }
+            Write-Host "  원격 변경을 보존하기 위해 별도 백업 브랜치 사용: $target"
         }
     }
-    $head = Invoke-Git rev-parse HEAD
-    if ($base -and -not (Test-Ancestor $base $head)) { throw '로컬 작업 브랜치에 원격 커밋이 포함되어 있지 않아 푸시를 중단했습니다.' }
-    if ($head -ceq $base) {
-        Write-WorkStep 4 4 '원격 작업 브랜치로 푸시 (push)'
-        Write-Host '  로컬과 원격 브랜치의 커밋이 같아 푸시를 건너뜁니다.'
+    if ($base -and $target -cne $WorkBranch -and (Invoke-Git rev-parse "$($base)^{tree}") -ceq $tree -and
+        (Test-Ancestor $head $base)) {
+        Write-Host "  $Remote/$WorkBranch 에 동일한 파일 상태가 이미 있습니다."
         return
     }
-    Assert-AllowedPaths @(Get-OutgoingPaths $base $head)
-    Write-Host "  전송할 커밋과 대상: $head → $Remote/$WorkBranch"
-    if ($base) {
-        Invoke-Git log --oneline "${base}..${head}" -- | Out-Host
-        if ($savedHead -ceq $headBeforeBackup -or $base -cne $headBeforeBackup -or $combineAfterSaving) {
-            Show-TreeChanges '원격 작업 브랜치와 전송할 파일 차이' $base $head
-        }
-    } else {
-        Write-Host '  원격 작업 브랜치를 새로 만듭니다.'
-        Invoke-Git -c core.quotepath=false log --oneline --name-status $head --not "--remotes=$Remote" -- | Out-Host
+    if ($targetBase -and (Invoke-Git rev-parse "$($targetBase)^{tree}") -ceq $tree -and (Test-Ancestor $head $targetBase)) {
+        Write-Host "  $Remote/$target 에 반영할 새 변경이 없습니다."
+        return
     }
-    if ($SyncConfig.deployment.mode -eq 'backup-push') {
-        Write-Host '  이 푸시는 자동 배포를 시작하므로 배포 전 검사를 실행합니다.'
-        try { Invoke-ProjectChecks } catch {
-            throw "$($_.Exception.Message) 커밋은 로컬에 남아 있습니다."
-        }
-        Assert-NoPendingOperation
-        Assert-Clean
-        Assert-WorkBranch
-        if ((Invoke-Git rev-parse HEAD) -cne $head) { throw '검사 중 커밋이 바뀌었습니다. 다시 실행하세요.' }
-        Confirm-Publish "$Remote/$WorkBranch 백업 및 자동 배포" -DirectDeploy:$DirectDeploy
-    } else {
-        Write-Host '  일반 백업입니다. 프로젝트 검사는 배포 단계에서 실행합니다.'
+    Assert-AllowedPaths @(Get-OutgoingPaths $targetBase $parent)
+    if ($target -cne $WorkBranch -and $tree -ceq (Invoke-Git rev-parse "$($head)^{tree}") -and
+        -not $targetBase -and (Test-Ancestor $head $base)) {
+        Write-Host '  원격에 들어간 로컬 커밋 외에 백업할 변경이 없습니다.'
+        return
     }
-    Write-WorkStep 4 4 '원격 작업 브랜치로 푸시 (push)'
-    Publish-Ref $head $WorkBranch
-    if ($Action -eq 'Menu') { Write-Host "  푸시 완료: $Remote/$WorkBranch" }
-    else { Write-Host "백업 완료: $Remote/$WorkBranch @ $head" }
-    if ($SyncConfig.deployment.mode -eq 'backup-push') { Write-Host '배포 결과는 GitHub Actions 또는 서비스에서 확인하세요.' }
+
+    Write-WorkStep 3 4 '별도 Git 작업 폴더에서 백업 커밋 준비'
+    $path = Join-Path ([IO.Path]::GetTempPath()) ("sync-backup-" + [guid]::NewGuid().ToString('N'))
+    New-IsolatedWorktree $parent $path
+    try {
+        Push-Location -LiteralPath $path
+        try {
+            $saved = $parent
+            if ((Invoke-Git rev-parse "$($parent)^{tree}") -cne $tree) {
+                Invoke-Git read-tree --reset -u $tree | Out-Host
+                Invoke-Git -c core.quotepath=false diff --cached --no-ext-diff --name-status -- | Out-Host
+                Invoke-Git commit @QuietGit -m "작업 백업: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-Host
+                $saved = Invoke-Git rev-parse HEAD
+                if ((Invoke-Git rev-parse "$($saved)^{tree}") -cne $tree) { throw '커밋 훅이 백업 파일을 변경했습니다.' }
+            }
+            Assert-AllowedPaths @(Get-OutgoingPaths $targetBase $saved)
+            if ($SyncConfig.deployment.mode -eq 'backup-push') {
+                Write-Host '  자동 배포 모드의 푸시이므로 검사를 실행합니다.'
+                Invoke-ProjectChecks
+                Assert-Clean
+                if ((Invoke-Git rev-parse HEAD) -cne $saved) { throw '검사 중 커밋이 바뀌었습니다.' }
+                Confirm-Publish "$Remote/$target 백업 및 자동 배포" -DirectDeploy:$DirectDeploy
+            }
+            Write-WorkStep 4 4 '백업 커밋 전송'
+            Write-Host "  $saved → $Remote/$target"
+            Publish-Ref $saved $target
+            $state = @{remote=$Remote;workBranch=$WorkBranch;target=$target;source=$head;published=$saved}
+            try {
+                $state | ConvertTo-Json -Compress | Set-Content -LiteralPath $statePath -Encoding UTF8
+            } catch { Write-Warning '푸시는 완료됐지만 다음 백업에 쓸 로컬 기록을 저장하지 못했습니다.' }
+            Write-Host "  푸시 완료: $Remote/$target"
+            if ($target -cne $WorkBranch) { Write-Host "  $WorkBranch 에 반영하려면 별도 백업 브랜치를 검토해 병합하세요." }
+        } finally { Pop-Location }
+    } finally { Remove-IsolatedWorktree $path }
 }
 
 function Get-GitHubRepository {
@@ -542,23 +593,49 @@ function Get-GitHubRepository {
     throw 'github-actions 모드에는 github.com Git 원격 주소가 필요합니다.'
 }
 
-function Deploy-Project {
-    $deploy = $SyncConfig.deployment
-    if (-not $deploy) { throw '이 프로젝트는 배포 미설정입니다. sync.config.json을 확인하세요.' }
-    $directDeploy = $Action -eq 'Menu'
-    if ($deploy.mode -eq 'backup-push') { Backup-Project -DirectDeploy:$directDeploy; return }
-    Write-WorkStep 1 4 '로컬과 원격 작업 브랜치의 커밋 일치 여부 확인'
-    Assert-NoPendingOperation
-    Assert-WorkBranch
-    Assert-Clean
+function Deploy-Project([switch]$MainOnly) {
+    $splitAppsScript = $SyncConfig.deployment.provider -eq 'apps-script' -and $SyncConfig.deployment.mode -eq 'legacy'
+    if ($MainOnly -and -not $splitAppsScript) { throw '[4]는 별도 main 반영을 지원하는 Apps Script 프로젝트에서 사용하세요.' }
+    Write-WorkStep 1 4 '원격 작업 브랜치의 배포 커밋 고정'
     Update-RemoteRefs
-    $head = Invoke-Git rev-parse HEAD
-    $remoteHead = if (Test-Ref $WorkRef) { Invoke-Git rev-parse $WorkRef }
-    Write-Host "  로컬 $WorkBranch @ $head"
-    if ($remoteHead) { Write-Host "  원격 $Remote/$WorkBranch @ $remoteHead" }
-    if ($head -cne $remoteHead) {
-        throw "배포하려면 로컬과 원격 작업 브랜치($Remote/$WorkBranch)의 커밋이 같아야 합니다. [1] 또는 [2]를 먼저 실행하세요."
+    if (-not (Test-Ref $WorkRef)) { throw "원격 $Remote/$WorkBranch 에 배포할 커밋이 없습니다. 먼저 [2]로 백업하세요." }
+    $DeploymentCommit = Invoke-Git rev-parse $WorkRef
+    Write-Host "  선택한 커밋: $Remote/$WorkBranch @ $DeploymentCommit"
+    Assert-AllowedPaths @(Get-NulPaths ls-tree -r --name-only -z $DeploymentCommit --)
+    $SourceProjectRoot = $ProjectRoot
+    $path = Join-Path ([IO.Path]::GetTempPath()) ('sync-deploy-' + [guid]::NewGuid().ToString('N'))
+    New-IsolatedWorktree $DeploymentCommit $path
+    try {
+        Push-Location -LiteralPath $path
+        try {
+            $ProjectRoot = $path
+            $ConfigPath = Join-Path $path 'sync.config.json'
+            $SyncConfig = Read-SyncConfig
+            if ($SyncConfig.remote -cne $Remote -or $SyncConfig.workBranch -cne $WorkBranch) {
+                throw '원본 설정의 원격·작업 브랜치가 배포 커밋의 설정과 다릅니다.'
+            }
+            $ReleaseBranch = $SyncConfig.releaseBranch
+            $ReleaseRef = "refs/remotes/$Remote/$ReleaseBranch"
+            $ExtraPrivateRegex = if ($SyncConfig.extraSensitivePattern) {
+                [regex]::new($SyncConfig.extraSensitivePattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromSeconds(1))
+            }
+            Assert-AllowedPaths @(Get-NulPaths ls-tree -r --name-only -z $DeploymentCommit --)
+            Invoke-DeploymentSnapshot $DeploymentCommit -MainOnly:$MainOnly -SplitAppsScript:$splitAppsScript
+        } finally { Pop-Location }
+    } finally { Remove-IsolatedWorktree $path }
+}
+
+function Invoke-DeploymentSnapshot([string]$Head, [switch]$MainOnly, [switch]$SplitAppsScript) {
+    if ($SplitAppsScript -and $SyncConfig.deployment.mode -ne 'legacy') {
+        throw '원격 dev에 분리된 배포 설정이 없습니다. 먼저 [2]로 수정 사항을 푸시하세요.'
     }
+    $deploy = $SyncConfig.deployment
+    if (-not $deploy) { throw '원격 커밋에 배포 설정이 없습니다. sync.config.json을 확인하세요.' }
+    if ($deploy.mode -eq 'backup-push') {
+        Write-Host '  자동 배포는 [2]에서 작업 브랜치에 푸시할 때 시작됩니다. 이미 푸시된 커밋은 서비스에서 결과를 확인하세요.'
+        return
+    }
+    $directDeploy = $Action -eq 'Menu'
     Write-Host "  배포 방식: $($deploy.mode)"
 
     switch ($deploy.mode) {
@@ -578,6 +655,7 @@ function Deploy-Project {
             }
         }
         'github-actions' {
+            if (-not $deploy.commitInput) { throw '선택한 커밋을 정확히 배포하려면 deployment.commitInput을 지정하고 워크플로에서 해당 SHA를 체크아웃하세요.' }
             $repo = Get-GitHubRepository
             $gh = Get-Executable 'gh'
             $null = Invoke-Git cat-file -e "${head}:.github/workflows/$($deploy.workflow)"
@@ -590,7 +668,17 @@ function Deploy-Project {
         'legacy' {
             $deployFile = Get-ProjectFile $deploy.script
             if (-not (Test-Path -LiteralPath $deployFile -PathType Leaf)) { throw "기존 배포 스크립트 없음: $($deploy.script)" }
-            $target = "$($deploy.script) @ $head"
+            if ($SplitAppsScript) {
+                $entryPoint = if ($MainOnly) { 'Invoke-MainBranchPromotion' } else { 'Invoke-AppsScriptDeployment' }
+                if (-not (Select-String -LiteralPath $deployFile -Pattern "^\s*function\s+$entryPoint\b" -Quiet)) {
+                    throw '원격 dev에 분리된 배포 스크립트가 없습니다. 먼저 [2]로 수정 사항을 푸시하세요.'
+                }
+                $target = if ($MainOnly) { "$Remote/$ReleaseBranch 병합 @ $head" }
+                          else { "Google Apps Script / $Remote/$WorkBranch @ $head" }
+            } else {
+                $entryPoint = 'Invoke-WebAppDeployment'
+                $target = "$($deploy.script) @ $head"
+            }
         }
     }
     Write-Host "  배포 대상: $target" -ForegroundColor Yellow
@@ -630,7 +718,10 @@ function Deploy-Project {
             Write-Host '설정된 배포 명령이 모두 성공했습니다.'
         }
         'legacy' {
-            Write-WorkStep 4 4 '기존 프로젝트 배포 스크립트 실행'
+            $step = if ($MainOnly) { '원격 dev 커밋을 main에 병합' }
+                    elseif ($SplitAppsScript) { 'dev에서 Google Apps Script 배포 요청' }
+                    else { '기존 프로젝트 배포 스크립트 실행' }
+            Write-WorkStep 4 4 $step
             # 기존 필드를 초기화하고 프로젝트가 자체 통계 항목을 추가할 수 있게 한다.
             $script:RunStats = @{
                 ChecksPlanned = 0
@@ -641,10 +732,9 @@ function Deploy-Project {
             }
             try {
                 . $deployFile
-                if (-not (Get-Command Invoke-WebAppDeployment -CommandType Function -ErrorAction SilentlyContinue)) {
-                    throw '기존 배포 스크립트에 Invoke-WebAppDeployment 함수가 없습니다.'
-                }
-                Invoke-WebAppDeployment
+                $entry = Get-Command $entryPoint -CommandType Function -ErrorAction SilentlyContinue
+                if (-not $entry) { throw "배포 스크립트에 $entryPoint 함수가 없습니다." }
+                & $entry
             } finally {
                 Remove-Variable -Name RunStats -Scope Script -ErrorAction SilentlyContinue
             }
@@ -729,12 +819,14 @@ function Invoke-Action([string]$SelectedAction) {
             'Start'  { Start-Project }
             'Backup' { Backup-Project }
             'Deploy' { Deploy-Project }
+            'Main'   { Deploy-Project -MainOnly }
         }
     } finally { $lock.Dispose() }
 }
 
 function Update-ProjectConfig {
     $script:SyncConfig = Read-SyncConfig
+    $script:DataSourcePaths = $SyncConfig.dataSourcePaths
     $script:WorkBranch = $SyncConfig.workBranch
     $script:ReleaseBranch = $SyncConfig.releaseBranch
     $script:Remote = $SyncConfig.remote
@@ -752,30 +844,29 @@ function Show-ConsolePage([string]$Title) {
     Write-Host "  작업 폴더: $ProjectRoot"
 }
 
+function Get-DeployMenuLabel {
+    if ($SyncConfig.deployment.provider -eq 'apps-script') { return '웹앱 배포' }
+    return '프로젝트 배포'
+}
+
 function Show-ProjectMenu([bool]$HasConfig, [string]$ConfigError, [string]$LastResult) {
     Show-ConsolePage 'GitHub 작업 도구'
     Write-Host "  $ReleaseLabel" -ForegroundColor Gray
     if (-not $ConfigError) { Write-Host "  원격 작업 브랜치: $Remote/$WorkBranch" }
     Write-Host ''
-    Write-Host '  [1] 작업 시작       작업 브랜치 전환 및 원격 커밋 반영'
-    Write-Host '  [2] 종료 백업       로컬 커밋 및 원격 브랜치 푸시'
-    Write-Host ''
-    $deployHint = if ($SyncConfig.deployment.mode -eq 'backup-push') {
-        '작업 브랜치 푸시로 자동 배포 시작'
-    } elseif ($SyncConfig.deployment) {
-        '설정된 방식으로 배포 실행'
-    } else {
-        '사용하려면 배포 설정 필요'
+    Write-Host '  작업 순서' -ForegroundColor Cyan
+    Write-Host '    [1] 작업 시작'
+    Write-Host '    [2] 종료 백업'
+    Write-Host "    [3] $(Get-DeployMenuLabel)"
+    if ($SyncConfig.deployment.provider -eq 'apps-script' -and $SyncConfig.deployment.mode -eq 'legacy') {
+        Write-Host '    [4] 주 브랜치 반영'
     }
-    Write-Host "  [3] 프로젝트 배포  $deployHint"
-    Write-Host '  [4] 상태 확인       미커밋 변경 및 로컬·원격 커밋 비교'
     Write-Host ''
-    Write-Host '  [0] 처음 설정 / 사용법       [5] 닫기'
+    Write-Host '  도구' -ForegroundColor Cyan
+    Write-Host '    [5] 상태 확인'
+    Write-Host '    [0] 사용법 및 처음 설정'
+    Write-Host '    [6] 종료'
     Write-Host ''
-    Write-Host '  평소 순서: [1] → AI와 작업 → AI에게 "종료" → [2]'
-    if ($SyncConfig.deployment.mode -eq 'backup-push') {
-        Write-Host '  이 프로젝트는 [2]에서 푸시하면 자동 배포가 시작되도록 설정되어 있습니다.' -ForegroundColor Yellow
-    }
     if ($ConfigError) {
         Write-Host '  설정 확인 필요: [0]에서 안내를 확인하세요.' -ForegroundColor Yellow
     } elseif (-not $HasConfig) {
@@ -794,8 +885,12 @@ function Show-ProjectHelp([bool]$HasConfig, [string]$ConfigError) {
     Write-Host '  작업 전: [1]을 누른 뒤 AI에게 "시작"이라고 말합니다.'
     Write-Host '  작업 후: AI에게 "종료"라고 말하고 정리가 끝나면 [2]를 누릅니다.'
     Write-Host ''
-    Write-Host '  사이트에 반영할 때: 배포 방식을 설정한 뒤 [3]을 누릅니다.'
-    Write-Host '  배포 설정이 필요하면 서비스 이름과 설정 파일 위치를 AI에게 알려 주세요.'
+    Write-Host '  [3] 배포는 Google Apps Script, GitHub Actions 등을 지원합니다.'
+    Write-Host '  Google Apps Script 웹앱은 기존 배포 스크립트나 clasp 명령으로 갱신합니다.'
+    if ($SyncConfig.deployment.provider -eq 'apps-script' -and $SyncConfig.deployment.mode -eq 'legacy') {
+        Write-Host '  [3]은 dev에 저장된 버전을 웹앱에 배포하고, [4]는 주 브랜치(main)에 병합합니다.'
+    }
+    Write-Host '  배포 설정 방법: 도구와 함께 배포되는 README.md를 확인하세요.'
     Write-Host ''
     Write-Host '  Git 용어'
     Write-Host '  fetch      원격의 커밋과 브랜치 정보를 가져옵니다.'
@@ -836,10 +931,10 @@ try {
     if ($Action -ne 'Menu') { Update-ProjectConfig; Invoke-Action $Action; return }
 
     $lastResult = ''
-    $menuActions = @{ '1' = 'Start'; '2' = 'Backup'; '3' = 'Deploy'; '4' = 'Status' }
+    $menuActions = @{ '1' = 'Start'; '2' = 'Backup'; '3' = 'Deploy'; '4' = 'Main'; '5' = 'Status' }
     $menuLabels = @{
-        '0' = '처음 설정 / 사용법'; '1' = '작업 시작'; '2' = '종료 백업'
-        '3' = '프로젝트 배포'; '4' = '상태 확인'
+        '0' = '사용법 및 처음 설정'; '1' = '작업 시작'; '2' = '종료 백업'
+        '4' = '주 브랜치 반영'; '5' = '상태 확인'
     }
     while ($true) {
         $hasConfig = Test-Path -LiteralPath $ConfigPath
@@ -849,13 +944,13 @@ try {
         do {
             $inputChoice = Read-Host '원하는 번호를 입력하고 Enter를 누르세요'
             $choice = ([string]$inputChoice).Trim()
-            if ($null -ne $inputChoice -and $choice -notmatch '^[0-5]$') {
-                Write-Host '  0~5 중 하나를 입력하세요.' -ForegroundColor Yellow
+            if ($null -ne $inputChoice -and $choice -notmatch '^[0-6]$') {
+                Write-Host '  0~6 중 하나를 입력하세요.' -ForegroundColor Yellow
             }
-        } while ($null -ne $inputChoice -and $choice -notmatch '^[0-5]$')
-        if ($null -eq $inputChoice -or $choice -eq '5') { break }
+        } while ($null -ne $inputChoice -and $choice -notmatch '^[0-6]$')
+        if ($null -eq $inputChoice -or $choice -eq '6') { break }
         $selected = $menuActions[$choice]
-        $label = $menuLabels[$choice]
+        $label = if ($choice -eq '3') { Get-DeployMenuLabel } else { $menuLabels[$choice] }
         Show-ConsolePage "[$choice] $label"
         try {
             if ($choice -eq '0') {
@@ -863,11 +958,6 @@ try {
                 if (-not $hasConfig -and (Test-Path -LiteralPath $ConfigPath)) { $lastResult = '처음 설정 완료. 다음은 [1] 작업 시작입니다.' }
             } elseif ($configError) {
                 throw '프로젝트 설정을 읽지 못했습니다. [0]에서 설정 파일 위치와 안내를 확인하세요.'
-            } elseif ($selected -eq 'Deploy' -and -not $SyncConfig.deployment) {
-                Write-Host ''
-                Write-Host '  이 프로젝트에는 배포 방식이 아직 설정되지 않았습니다.' -ForegroundColor Yellow
-                Write-Host '  다음: GitHub 백업은 [2], 배포 설정 안내는 [0]을 누르세요.'
-                $lastResult = '배포 설정 필요'
             } else {
                 Invoke-Action $selected
                 $lastResult = if ($selected -eq 'Deploy') { '배포 단계 종료' } else { "$label 완료" }
